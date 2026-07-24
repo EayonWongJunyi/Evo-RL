@@ -19,6 +19,7 @@ control and dataset writing inside ``recording_loop.py`` so human-in-loop
 takeover semantics stay in one place.
 """
 import logging
+import math
 import pickle  # nosec
 import threading
 import time
@@ -26,6 +27,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
+
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
+from lerobot.policies.rtc.latency_tracker import LatencyTracker
 
 if TYPE_CHECKING:
     from lerobot.async_inference.helpers import TimedAction
@@ -58,6 +62,7 @@ class RemotePolicyRecordConfig:
     aggregate_fn_name: str = "latest_only"
     obs_queue_timeout_s: float = 10.0
     rename_map: dict[str, str] = field(default_factory=dict)
+    rtc: RTCConfig = field(default_factory=RTCConfig)
 
     def __post_init__(self) -> None:
         if not self.enable:
@@ -81,6 +86,16 @@ class RemotePolicyRecordConfig:
             )
         if self.obs_queue_timeout_s < 0:
             raise ValueError("`remote_policy.obs_queue_timeout_s` must be non-negative.")
+        if self.rtc.enabled:
+            if self.policy_type != "pi05":
+                raise ValueError(
+                    "Remote RTC currently requires `remote_policy.policy_type=pi05`."
+                )
+            if self.rtc.execution_horizon > self.actions_per_chunk:
+                raise ValueError(
+                    "`remote_policy.rtc.execution_horizon` cannot exceed "
+                    "`remote_policy.actions_per_chunk`."
+                )
 
 
 class RemotePolicyActionClient:
@@ -110,6 +125,9 @@ class RemotePolicyActionClient:
         self._state_lock = threading.Lock()
         self._request_thread: threading.Thread | None = None
         self._generation = 0
+        self._latency_tracker = LatencyTracker()
+        self._server_state_uncertain = False
+        self._last_rtc_lead_warning_t = 0.0
 
     @property
     def _rpc_timeout_s(self) -> float:
@@ -130,6 +148,7 @@ class RemotePolicyActionClient:
             actions_per_chunk=self.cfg.actions_per_chunk,
             device=self.cfg.policy_device,
             rename_map=self.cfg.rename_map,
+            rtc_config=self.cfg.rtc,
         )
         self.stub.SendPolicyInstructions(self.services_pb2.PolicySetup(data=pickle.dumps(policy_config)))
         logging.info("Remote policy recording client connected to %s.", self.cfg.server_address)
@@ -147,6 +166,8 @@ class RemotePolicyActionClient:
         # Sync server dedup / policy internal state when a new episode starts or
         # control returns to the policy after human takeover.
         self.stub.Ready(self.services_pb2.Empty(), timeout=self._rpc_timeout_s)
+        with self._state_lock:
+            self._server_state_uncertain = False
 
     def _ready_to_send_observation(self) -> bool:
         with self._state_lock:
@@ -154,7 +175,14 @@ class RemotePolicyActionClient:
                 return True
             return len(self.action_queue) / self.cfg.actions_per_chunk <= self.cfg.chunk_size_threshold
 
-    def _send_observation(self, observation: dict, timestep: int, task: str | None, must_go: bool) -> None:
+    def _send_observation(
+        self,
+        observation: dict,
+        timestep: int,
+        task: str | None,
+        must_go: bool,
+        inference_delay: int,
+    ) -> None:
         from lerobot.async_inference.helpers import TimedObservation
         from lerobot.transport.utils import send_bytes_in_chunks
 
@@ -167,6 +195,7 @@ class RemotePolicyActionClient:
             timestep=max(timestep, 0),
             observation=raw_observation,
             must_go=must_go,
+            inference_delay=inference_delay,
         )
         observation_bytes = pickle.dumps(timed_observation)
         observation_iterator = send_bytes_in_chunks(
@@ -206,6 +235,24 @@ class RemotePolicyActionClient:
                 logging.info("Discarding remote actions from stale generation %d.", generation)
                 return
 
+            if self.cfg.rtc.enabled:
+                future_actions = [
+                    action
+                    for action in incoming_actions
+                    if action.get_timestep() > self.latest_action_timestep
+                ]
+                future_actions.sort(key=lambda action: action.get_timestep())
+                if incoming_actions and not future_actions:
+                    logging.warning(
+                        "RTC action chunk was fully stale at latest_action_timestep=%d. "
+                        "Incoming range: %d..%d.",
+                        self.latest_action_timestep,
+                        incoming_actions[0].get_timestep(),
+                        incoming_actions[-1].get_timestep(),
+                    )
+                self.action_queue = future_actions
+                return
+
             current_actions = {action.get_timestep(): action for action in self.action_queue}
             merged = {}
 
@@ -239,6 +286,45 @@ class RemotePolicyActionClient:
 
             self.action_queue = [merged[timestep] for timestep in sorted(merged)]
 
+    def _recover_server_if_needed(self) -> None:
+        if not self.cfg.rtc.enabled:
+            return
+        with self._state_lock:
+            should_recover = self._server_state_uncertain
+        if not should_recover:
+            return
+
+        logging.warning("Resetting remote policy state after an uncertain RTC request.")
+        self.stub.Ready(self.services_pb2.Empty(), timeout=self._rpc_timeout_s)
+        with self._state_lock:
+            self._server_state_uncertain = False
+
+    def _estimate_inference_delay(self) -> int:
+        with self._state_lock:
+            return math.ceil(self._latency_tracker.max() / self.environment_dt)
+
+    def _warn_if_rtc_lead_is_insufficient(self, inference_delay: int) -> None:
+        if not self.cfg.rtc.enabled:
+            return
+        with self._state_lock:
+            queue_size = len(self.action_queue)
+        required_lead = inference_delay + self.cfg.rtc.execution_horizon
+        if not queue_size or queue_size >= required_lead:
+            return
+
+        now = time.monotonic()
+        if now - self._last_rtc_lead_warning_t < 1.0:
+            return
+        self._last_rtc_lead_warning_t = now
+        logging.warning(
+            "RTC requested with %d queued actions, below estimated inference delay + execution "
+            "horizon (%d + %d). Increase chunk_size_threshold/actions_per_chunk, lower FPS, "
+            "or reduce inference latency.",
+            queue_size,
+            inference_delay,
+            self.cfg.rtc.execution_horizon,
+        )
+
     def _request_actions(
         self,
         observation: dict,
@@ -246,13 +332,29 @@ class RemotePolicyActionClient:
         timestep: int,
         generation: int,
     ) -> None:
-        self._send_observation(
-            observation=observation,
-            timestep=timestep,
-            task=task,
-            must_go=True,
-        )
-        self._receive_actions(generation=generation)
+        self._recover_server_if_needed()
+        inference_delay = self._estimate_inference_delay()
+        self._warn_if_rtc_lead_is_insufficient(inference_delay)
+        request_started_t = time.perf_counter()
+        try:
+            self._send_observation(
+                observation=observation,
+                timestep=timestep,
+                task=task,
+                must_go=True,
+                inference_delay=inference_delay,
+            )
+            self._receive_actions(generation=generation)
+        except Exception:
+            if self.cfg.rtc.enabled:
+                with self._state_lock:
+                    self._server_state_uncertain = True
+            raise
+        else:
+            latency_s = time.perf_counter() - request_started_t
+            with self._state_lock:
+                if generation == self._generation:
+                    self._latency_tracker.add(latency_s)
 
     def _background_request(
         self,

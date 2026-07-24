@@ -85,10 +85,10 @@ class ActionQueue:
         Returns:
             int: Number of unconsumed actions.
         """
-        if self.queue is None:
-            return 0
-        length = len(self.queue)
-        return length - self.last_index
+        with self.lock:
+            if self.queue is None:
+                return 0
+            return max(len(self.queue) - self.last_index, 0)
 
     def empty(self) -> bool:
         """Check if the queue is empty.
@@ -96,11 +96,8 @@ class ActionQueue:
         Returns:
             bool: True if no actions remain, False otherwise.
         """
-        if self.queue is None:
-            return True
-
-        length = len(self.queue)
-        return length - self.last_index <= 0
+        with self.lock:
+            return self.queue is None or self.last_index >= len(self.queue)
 
     def get_action_index(self) -> int:
         """Get the current action consumption index.
@@ -108,7 +105,8 @@ class ActionQueue:
         Returns:
             int: Index of the next action to be consumed.
         """
-        return self.last_index
+        with self.lock:
+            return self.last_index
 
     def get_left_over(self) -> Tensor | None:
         """Get leftover original actions for RTC prev_chunk_left_over.
@@ -123,7 +121,7 @@ class ActionQueue:
         with self.lock:
             if self.original_queue is None:
                 return None
-            return self.original_queue[self.last_index :]
+            return self.original_queue[self.last_index :].clone()
 
     def merge(
         self,
@@ -145,6 +143,14 @@ class ActionQueue:
             action_index_before_inference: Index before inference started, for validation.
         """
         with self.lock:
+            if real_delay < 0:
+                raise ValueError(f"real_delay must be non-negative, got {real_delay}")
+            if original_actions.ndim != 2 or processed_actions.ndim != 2:
+                raise ValueError("ActionQueue expects tensors with shape (time_steps, action_dim).")
+            if len(original_actions) != len(processed_actions):
+                raise ValueError(
+                    "original_actions and processed_actions must contain the same number of steps."
+                )
             self._check_delays(real_delay, action_index_before_inference)
 
             if self.cfg.enabled:

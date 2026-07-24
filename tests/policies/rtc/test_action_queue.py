@@ -823,3 +823,16 @@ def test_typical_non_rtc_workflow(action_queue_rtc_disabled, sample_actions):
 
     # Should have 10 remaining + 50 new = 60
     assert action_queue_rtc_disabled.qsize() == 60
+
+
+def test_merge_rejects_invalid_delay_and_shapes(action_queue_rtc_enabled, sample_actions):
+    with pytest.raises(ValueError, match="real_delay"):
+        action_queue_rtc_enabled.merge(
+            sample_actions["original"], sample_actions["processed"], real_delay=-1
+        )
+
+    with pytest.raises(ValueError, match="shape"):
+        action_queue_rtc_enabled.merge(torch.zeros(1, 2, 3), torch.zeros(1, 2, 3), real_delay=0)
+
+    with pytest.raises(ValueError, match="same number"):
+        action_queue_rtc_enabled.merge(torch.zeros(2, 3), torch.zeros(1, 3), real_delay=0)

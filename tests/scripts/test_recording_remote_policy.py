@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle  # nosec
 import threading
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -19,6 +20,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
+from lerobot.policies.rtc.latency_tracker import LatencyTracker
 from lerobot.scripts.recording_remote_policy import (
     AGGREGATE_FUNCTIONS,
     RemotePolicyActionClient,
@@ -45,9 +48,14 @@ class FakeTimedAction:
 class FakeStub:
     def __init__(self):
         self.ready_timeouts = []
+        self.policy_setups = []
 
     def Ready(self, request, timeout=None):  # noqa: N802
         self.ready_timeouts.append(timeout)
+        return request
+
+    def SendPolicyInstructions(self, request):  # noqa: N802
+        self.policy_setups.append(request)
         return request
 
 
@@ -63,7 +71,10 @@ def make_client() -> RemotePolicyActionClient:
     )
     client.robot = SimpleNamespace(action_features=["joint.pos"])
     client.environment_dt = 0.01
-    client.services_pb2 = SimpleNamespace(Empty=lambda: object())
+    client.services_pb2 = SimpleNamespace(
+        Empty=lambda: object(),
+        PolicySetup=lambda data: SimpleNamespace(data=data),
+    )
     client.stub = FakeStub()
     client.action_queue = []
     client.latest_action_timestep = -1
@@ -72,11 +83,49 @@ def make_client() -> RemotePolicyActionClient:
     client._state_lock = threading.Lock()
     client._request_thread = None
     client._generation = 0
+    client._latency_tracker = LatencyTracker()
+    client._server_state_uncertain = False
+    client._last_rtc_lead_warning_t = 0.0
     return client
 
 
 def make_action(timestep: int) -> FakeTimedAction:
     return FakeTimedAction(timestamp=float(timestep), timestep=timestep, action=torch.tensor([timestep]))
+
+
+def test_rtc_config_requires_pi05_and_fits_action_chunk():
+    with pytest.raises(ValueError, match="pi05"):
+        RemotePolicyRecordConfig(
+            enable=True,
+            policy_type="smolvla",
+            pretrained_name_or_path="unused",
+            actions_per_chunk=50,
+            rtc=RTCConfig(enabled=True),
+        )
+
+    with pytest.raises(ValueError, match="cannot exceed"):
+        RemotePolicyRecordConfig(
+            enable=True,
+            policy_type="pi05",
+            pretrained_name_or_path="unused",
+            actions_per_chunk=5,
+            rtc=RTCConfig(enabled=True, execution_horizon=10),
+        )
+
+
+def test_start_sends_rtc_config(monkeypatch):
+    client = make_client()
+    client.cfg.rtc = RTCConfig(enabled=True, execution_horizon=2)
+    monkeypatch.setattr(
+        "lerobot.async_inference.helpers.map_robot_keys_to_lerobot_features",
+        lambda _robot: {},
+    )
+
+    client.start()
+
+    setup = pickle.loads(client.stub.policy_setups[0].data)  # nosec
+    assert setup.rtc_config.enabled is True
+    assert setup.rtc_config.execution_horizon == 2
 
 
 def test_reset_waits_for_inflight_request_and_rejects_stale_actions():
@@ -173,3 +222,44 @@ def test_empty_action_queue_waits_and_retries_inference(monkeypatch, caplog):
     assert action == {"joint.pos": 7}
     assert attempts == 2
     assert "action queue is empty and inference failed; retrying" in caplog.text
+
+
+def test_request_sends_estimated_inference_delay():
+    client = make_client()
+    client._latency_tracker.add(0.025)
+    sent_delays = []
+    client._send_observation = lambda **kwargs: sent_delays.append(kwargs["inference_delay"])
+    client._receive_actions = lambda generation: None
+
+    client._request_actions({}, "task", 4, client._generation)
+
+    assert sent_delays == [3]
+
+
+def test_rtc_merge_replaces_future_queue_without_aggregation():
+    client = make_client()
+    client.cfg.rtc = RTCConfig(enabled=True, execution_horizon=2)
+    client.latest_action_timestep = 9
+    client.action_queue = [make_action(10), make_action(11), make_action(12)]
+    incoming = [
+        FakeTimedAction(float(timestep), timestep, torch.tensor([100 + timestep]))
+        for timestep in range(8, 14)
+    ]
+
+    client._merge_actions(incoming, generation=client._generation)
+
+    assert [action.get_timestep() for action in client.action_queue] == [10, 11, 12, 13]
+    assert [action.get_action().item() for action in client.action_queue] == [110, 111, 112, 113]
+
+
+def test_uncertain_request_resets_server_before_retry():
+    client = make_client()
+    client.cfg.rtc = RTCConfig(enabled=True, execution_horizon=2)
+    client._server_state_uncertain = True
+    client._send_observation = lambda **_kwargs: None
+    client._receive_actions = lambda generation: None
+
+    client._request_actions({}, None, 0, client._generation)
+
+    assert client.stub.ready_timeouts == [client._rpc_timeout_s]
+    assert client._server_state_uncertain is False

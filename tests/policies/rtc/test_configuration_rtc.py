@@ -16,6 +16,8 @@
 
 """Tests for RTC configuration module."""
 
+import pytest
+
 from lerobot.configs.types import RTCAttentionSchedule
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
@@ -63,3 +65,14 @@ def test_rtc_config_partial_initialization():
     assert config.prefix_attention_schedule == RTCAttentionSchedule.LINEAR
     assert config.execution_horizon == 10
     assert config.debug is False
+
+
+def test_rtc_config_normalizes_schedule_string():
+    config = RTCConfig(prefix_attention_schedule="exp")
+
+    assert config.prefix_attention_schedule == RTCAttentionSchedule.EXP
+
+
+def test_rtc_config_rejects_non_positive_execution_horizon():
+    with pytest.raises(ValueError, match="execution_horizon"):
+        RTCConfig(execution_horizon=0)

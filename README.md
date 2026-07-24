@@ -503,6 +503,34 @@ lerobot-human-inloop-record \
   --resume=true
 ```
 
+For Pi05 inference on a remote server, start the server with the same FPS as the
+recording dataset, then replace `--policy.path` with the remote policy options:
+
+```bash
+python -m lerobot.async_inference.policy_server \
+  --host=0.0.0.0 \
+  --port=8099 \
+  --fps=30
+
+lerobot-human-inloop-record \
+  <ROBOT_TELEOP_AND_DATASET_ARGUMENTS> \
+  --remote_policy.enable=true \
+  --remote_policy.server_address=<SERVER_IP>:8099 \
+  --remote_policy.policy_type=pi05 \
+  --remote_policy.pretrained_name_or_path=<PI05_CHECKPOINT> \
+  --remote_policy.policy_device=cuda:0 \
+  --remote_policy.actions_per_chunk=50 \
+  --remote_policy.chunk_size_threshold=0.5 \
+  --remote_policy.rtc.enabled=true \
+  --remote_policy.rtc.execution_horizon=10 \
+  --remote_policy.rtc.max_guidance_weight=10 \
+  --remote_policy.rtc.prefix_attention_schedule=EXP
+```
+
+Remote RTC is currently supported only for Pi05. Keep enough queued actions to
+cover the measured inference delay plus `execution_horizon`; the client logs a
+warning when the configured queue lead is insufficient.
+
 Dataset continuation options:
 
 - **Append in place:** keep `--resume=true` and continue recording into the same dataset.

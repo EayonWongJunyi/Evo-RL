@@ -199,7 +199,7 @@ CUDA_VISIBLE_DEVICES=5 lerobot-train \
 
 
 # 6.启动远程推理服务
-python -m lerobot.async_inference.policy_server  --host=0.0.0.0 --port=8099
+python -m lerobot.async_inference.policy_server  --host=0.0.0.0 --port=8099 --fps=30
 
 # 7.真机端启动人在环采集
 lerobot-human-inloop-record \
@@ -217,4 +217,8 @@ lerobot-human-inloop-record \
 --remote_policy.policy_device=cuda:0 \
 --remote_policy.client_device=cpu \
 --remote_policy.actions_per_chunk=50 \
---remote_policy.chunk_size_threshold=0.5
+--remote_policy.chunk_size_threshold=0.5 \
+--remote_policy.rtc.enabled=true \
+--remote_policy.rtc.execution_horizon=10 \
+--remote_policy.rtc.max_guidance_weight=10 \
+--remote_policy.rtc.prefix_attention_schedule=EXP

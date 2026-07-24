@@ -167,6 +167,17 @@ def human_inloop_record(cfg: RecordConfig):
         cfg.acp_inference.use_cfg,
         cfg.acp_inference.cfg_beta,
     )
+    if cfg.remote_policy.enable:
+        logging.info(
+            "Remote policy: server=%s policy_type=%s rtc_enabled=%s execution_horizon=%d "
+            "max_guidance_weight=%.3f prefix_attention_schedule=%s.",
+            cfg.remote_policy.server_address,
+            cfg.remote_policy.policy_type,
+            cfg.remote_policy.rtc.enabled,
+            cfg.remote_policy.rtc.execution_horizon,
+            cfg.remote_policy.rtc.max_guidance_weight,
+            cfg.remote_policy.rtc.prefix_attention_schedule.value,
+        )
     return record(cfg)
 
 

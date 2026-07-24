@@ -39,6 +39,7 @@ import grpc
 import torch
 
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.processor import (
     PolicyAction,
     PolicyProcessorPipeline,
@@ -78,6 +79,7 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
 
         self._predicted_timesteps_lock = threading.Lock()
         self._predicted_timesteps = set()
+        self._rtc_state_lock = threading.Lock()
 
         self.last_processed_obs = None
 
@@ -89,6 +91,9 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         self.policy = None
         self.preprocessor: PolicyProcessorPipeline[dict[str, Any], dict[str, Any]] | None = None
         self.postprocessor: PolicyProcessorPipeline[PolicyAction, PolicyAction] | None = None
+        self.rtc_config: RTCConfig | None = None
+        self._rtc_original_actions: torch.Tensor | None = None
+        self._rtc_chunk_start_timestep: int | None = None
 
     @property
     def running(self):
@@ -103,9 +108,17 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         # only running inference on the latest observation received by the server
         self.shutdown_event.set()
         self.observation_queue = Queue(maxsize=1)
+        self.last_processed_obs = None
 
         with self._predicted_timesteps_lock:
             self._predicted_timesteps = set()
+        with self._rtc_state_lock:
+            self._rtc_original_actions = None
+            self._rtc_chunk_start_timestep = None
+
+        for component in (self.policy, self.preprocessor, self.postprocessor):
+            if component is not None and hasattr(component, "reset"):
+                component.reset()
 
     def Ready(self, request, context):  # noqa: N802
         client_id = context.peer()
@@ -147,6 +160,15 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         self.policy_type = policy_specs.policy_type  # act, pi0, etc.
         self.lerobot_features = policy_specs.lerobot_features
         self.actions_per_chunk = policy_specs.actions_per_chunk
+        self.rtc_config = getattr(policy_specs, "rtc_config", None)
+        if self.rtc_config is not None and self.rtc_config.enabled:
+            if self.policy_type != "pi05":
+                raise ValueError("Remote RTC currently supports only the pi05 policy.")
+            if self.rtc_config.execution_horizon > self.actions_per_chunk:
+                raise ValueError(
+                    "RTC execution_horizon cannot exceed actions_per_chunk "
+                    f"({self.rtc_config.execution_horizon} > {self.actions_per_chunk})."
+                )
 
         policy_class = get_policy_class(self.policy_type)
 
@@ -160,6 +182,18 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
         )
         # Move policy to device (in case device wasn't set during initialization)
         self.policy.to(self.device)
+        self.policy.config.rtc_config = self.rtc_config
+        if self._rtc_enabled():
+            if not hasattr(self.policy, "init_rtc_processor"):
+                raise TypeError("Pi05 policy does not expose init_rtc_processor().")
+            self.policy.init_rtc_processor()
+            self.logger.info(
+                "RTC enabled | policy=pi05 | execution_horizon=%d | "
+                "max_guidance_weight=%.3f | prefix_attention_schedule=%s",
+                self.rtc_config.execution_horizon,
+                self.rtc_config.max_guidance_weight,
+                self.rtc_config.prefix_attention_schedule.value,
+            )
 
         # Load preprocessor and postprocessor, overriding device to match requested device
         device_override = {"device": self.device}
@@ -332,9 +366,45 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
             for i, action in enumerate(action_chunk)
         ]
 
-    def _get_action_chunk(self, observation: dict[str, torch.Tensor]) -> torch.Tensor:
+    def _rtc_enabled(self) -> bool:
+        return self.rtc_config is not None and self.rtc_config.enabled
+
+    def _get_rtc_leftover(self, timestep: int) -> torch.Tensor | None:
+        with self._rtc_state_lock:
+            if self._rtc_original_actions is None or self._rtc_chunk_start_timestep is None:
+                return None
+            offset = timestep - self._rtc_chunk_start_timestep
+            if offset < 0:
+                self.logger.warning(
+                    "RTC observation timestep %d precedes current chunk start %d; ignoring prefix.",
+                    timestep,
+                    self._rtc_chunk_start_timestep,
+                )
+                return None
+            leftover = self._rtc_original_actions[:, offset:].clone()
+        return leftover if leftover.shape[1] > 0 else None
+
+    def _set_rtc_action_chunk(self, action_chunk: torch.Tensor, timestep: int) -> None:
+        with self._rtc_state_lock:
+            self._rtc_original_actions = action_chunk.detach().clone()
+            self._rtc_chunk_start_timestep = timestep
+
+    def _get_action_chunk(
+        self,
+        observation: dict[str, torch.Tensor],
+        *,
+        timestep: int,
+        inference_delay: int,
+    ) -> torch.Tensor:
         """Get an action chunk from the policy. The chunk contains only"""
-        chunk = self.policy.predict_action_chunk(observation)
+        rtc_kwargs = {}
+        if self._rtc_enabled():
+            rtc_kwargs = {
+                "inference_delay": inference_delay,
+                "prev_chunk_left_over": self._get_rtc_leftover(timestep),
+                "execution_horizon": self.rtc_config.execution_horizon,
+            }
+        chunk = self.policy.predict_action_chunk(observation, **rtc_kwargs)
         if chunk.ndim != 3:
             chunk = chunk.unsqueeze(0)  # adding batch dimension, now shape is (B, chunk_size, action_dim)
 
@@ -367,21 +437,18 @@ class PolicyServer(services_pb2_grpc.AsyncInferenceServicer):
 
         """3. Get action chunk"""
         start_inference = time.perf_counter()
-        action_tensor = self._get_action_chunk(observation)
+        inference_delay = max(getattr(observation_t, "inference_delay", 0), 0)
+        action_tensor = self._get_action_chunk(
+            observation,
+            timestep=observation_t.get_timestep(),
+            inference_delay=inference_delay,
+        )
+        if self._rtc_enabled():
+            self._set_rtc_action_chunk(action_tensor, observation_t.get_timestep())
         inference_time = time.perf_counter() - start_inference
         self.logger.info(
             f"Preprocessing and inference took {inference_time:.4f}s, action shape: {action_tensor.shape}"
         )
-
-        # ========== 调试信息开始 ==========
-        print(f"[DEBUG] action_tensor.shape = {action_tensor.shape}")   # 预期 (B, chunk_size, action_dim)
-        # print(f"[DEBUG] self.policy.config.action_dim = {self.policy.config.action_dim}")
-        # 如果 postprocessor 内部有 mean, std，也可打印（需要访问内部属性）
-        if hasattr(self.postprocessor, 'steps'):
-            for step in self.postprocessor.steps:
-                if hasattr(step, 'mean') and hasattr(step, 'std'):
-                    print(f"[DEBUG] step {step.__class__.__name__} mean len={len(step.mean)} std len={len(step.std)}")
-        # ========== 调试信息结束 ==========
 
         """4. Apply postprocessor"""
         # Apply postprocessor (handles unnormalization and device movement)

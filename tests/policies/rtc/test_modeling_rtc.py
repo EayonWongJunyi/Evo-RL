@@ -404,32 +404,11 @@ def test_denoise_step_with_prev_chunk(rtc_processor_debug_disabled):
         original_denoise_step_partial=mock_denoiser,
     )
 
-    expected_result = torch.tensor(
-        [
-            [
-                [1.8000],
-                [1.8000],
-                [1.8000],
-                [1.8000],
-                [1.8000],
-                [1.5833],
-                [1.3667],
-                [1.1500],
-                [0.9333],
-                [0.7167],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-            ]
-        ]
-    )
+    weights = rtc_processor_debug_disabled.get_prefix_weights(5, 10, 20).view(1, 20, 1)
+    base_velocity = mock_denoiser(x_t)
+    x1_t = x_t - 0.5 * base_velocity
+    error = (prev_chunk - x1_t) * weights
+    expected_result = base_velocity - 2.0 * (0.75 * error)
 
     assert torch.allclose(result, expected_result, atol=1e-4)
 
@@ -479,34 +458,65 @@ def test_denoise_step_uses_custom_execution_horizon():
         execution_horizon=15,
     )
 
-    expected_result = torch.tensor(
-        [
-            [
-                [1.8000],
-                [1.8000],
-                [1.8000],
-                [1.8000],
-                [1.8000],
-                [1.6818],
-                [1.5636],
-                [1.4455],
-                [1.3273],
-                [1.2091],
-                [1.0909],
-                [0.9727],
-                [0.8545],
-                [0.7364],
-                [0.6182],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-                [0.5000],
-            ]
-        ]
-    )
+    weights = processor.get_prefix_weights(5, 15, 20).view(1, 20, 1)
+    base_velocity = mock_denoiser(x_t)
+    x1_t = x_t - 0.5 * base_velocity
+    padded_prev_chunk = torch.nn.functional.pad(prev_chunk, (0, 0, 0, 5))
+    error = (padded_prev_chunk - x1_t) * weights
+    expected_result = base_velocity - 2.0 * (0.75 * error)
 
     assert torch.allclose(result, expected_result, atol=1e-4)
+
+
+def test_denoise_step_preserves_dtype_when_padding_previous_chunk():
+    processor = RTCProcessor(RTCConfig(execution_horizon=5))
+    x_t = torch.ones(1, 10, 2, dtype=torch.bfloat16)
+    prev_chunk = torch.zeros(1, 5, 2, dtype=torch.float32)
+
+    result = processor.denoise_step(
+        x_t=x_t,
+        prev_chunk_left_over=prev_chunk,
+        inference_delay=2,
+        time=0.5,
+        original_denoise_step_partial=lambda x: x * 0.5,
+    )
+
+    assert result.dtype == torch.bfloat16
+    assert result.shape == x_t.shape
+
+
+def test_denoise_step_rejects_invalid_delay_and_action_shape():
+    processor = RTCProcessor(RTCConfig())
+    x_t = torch.ones(1, 10, 2)
+
+    with pytest.raises(ValueError, match="inference_delay"):
+        processor.denoise_step(x_t, torch.ones_like(x_t), -1, 0.5, lambda x: x)
+
+    with pytest.raises(ValueError, match="cannot exceed"):
+        processor.denoise_step(x_t, torch.ones(1, 10, 3), 1, 0.5, lambda x: x)
+
+
+def test_denoise_step_zero_pads_pi05_action_dimension():
+    processor = RTCProcessor(
+        RTCConfig(
+            execution_horizon=2,
+            prefix_attention_schedule=RTCAttentionSchedule.ONES,
+        )
+    )
+    x_t = torch.zeros(1, 4, 5)
+    prev_chunk = torch.ones(1, 4, 3)
+
+    result = processor.denoise_step(
+        x_t=x_t,
+        prev_chunk_left_over=prev_chunk,
+        inference_delay=0,
+        time=0.5,
+        original_denoise_step_partial=lambda x: x,
+    )
+
+    assert result.shape == x_t.shape
+    assert torch.count_nonzero(result[..., 3:]) == 0
+    assert torch.count_nonzero(result[..., :3]) > 0
 
 
 def test_denoise_step_guidance_weight_at_time_zero():

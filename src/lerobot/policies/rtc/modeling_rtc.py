@@ -150,7 +150,7 @@ class RTCProcessor:
               right-padded with zeros to match ``T``.
             - Prefix weights are constructed via ``get_prefix_weights(inference_delay, execution_horizon, T)``
               and broadcast to ``(B, T, A)``.
-            - Guidance correction is computed via autograd using ``x1_t = x_t + time * v_t`` and
+            - Guidance correction is computed via autograd using ``x1_t = x_t - time * v_t`` and
               ``error = (prev_chunk_left_over - x1_t) * weights``.
             - The final guidance weight is clamped by ``max_guidance_weight`` from the config.
 
@@ -158,15 +158,21 @@ class RTCProcessor:
             https://www.physicalintelligence.company/download/real_time_chunking.pdf
         """
 
-        # In the original implementation, the time goes from 0 to 1 and
-        # In our implementation, the time goes from 1 to 0
-        # So we need to invert the time
-        tau = 1 - time
-
         if prev_chunk_left_over is None:
-            # First step, no guidance - return v_t
-            v_t = original_denoise_step_partial(x_t)
-            return v_t
+            return original_denoise_step_partial(x_t)
+
+        if x_t.ndim not in (2, 3):
+            raise ValueError(f"x_t must have shape (T, A) or (B, T, A), got {tuple(x_t.shape)}")
+        if prev_chunk_left_over.ndim not in (2, 3):
+            raise ValueError(
+                "prev_chunk_left_over must have shape (T, A) or (B, T, A), "
+                f"got {tuple(prev_chunk_left_over.shape)}"
+            )
+        if inference_delay is None or int(inference_delay) != inference_delay or inference_delay < 0:
+            raise ValueError(f"inference_delay must be non-negative, got {inference_delay}")
+        inference_delay = int(inference_delay)
+        if prev_chunk_left_over.shape[-2] == 0:
+            return original_denoise_step_partial(x_t)
 
         x_t = x_t.clone().detach()
 
@@ -182,48 +188,70 @@ class RTCProcessor:
 
         if execution_horizon is None:
             execution_horizon = self.rtc_config.execution_horizon
+        if execution_horizon <= 0:
+            raise ValueError(f"execution_horizon must be positive, got {execution_horizon}")
+
+        if prev_chunk_left_over.shape[0] != x_t.shape[0]:
+            raise ValueError(
+                "prev_chunk_left_over and x_t must have the same batch size, "
+                f"got {prev_chunk_left_over.shape[0]} and {x_t.shape[0]}"
+            )
+        if prev_chunk_left_over.shape[2] > x_t.shape[2]:
+            raise ValueError(
+                "prev_chunk_left_over action dimension cannot exceed x_t action dimension, "
+                f"got {prev_chunk_left_over.shape[2]} and {x_t.shape[2]}"
+            )
+
+        prev_chunk_left_over = prev_chunk_left_over.to(device=x_t.device, dtype=x_t.dtype)
+        if prev_chunk_left_over.shape[2] < x_t.shape[2]:
+            padded_action_dim = x_t.new_zeros(
+                prev_chunk_left_over.shape[0],
+                prev_chunk_left_over.shape[1],
+                x_t.shape[2],
+            )
+            padded_action_dim[..., : prev_chunk_left_over.shape[2]] = prev_chunk_left_over
+            prev_chunk_left_over = padded_action_dim
 
         # If the previous action chunk is to short then it doesn't make sense to use long execution horizon
         # because there is nothing to merge
         if execution_horizon > prev_chunk_left_over.shape[1]:
             execution_horizon = prev_chunk_left_over.shape[1]
 
-        batch_size = x_t.shape[0]
         action_chunk_size = x_t.shape[1]
-        action_dim = x_t.shape[2]
 
-        if prev_chunk_left_over.shape[1] < action_chunk_size or prev_chunk_left_over.shape[2] < action_dim:
-            padded = torch.zeros(batch_size, action_chunk_size, action_dim).to(x_t.device)
-            padded[:, : prev_chunk_left_over.shape[1], : prev_chunk_left_over.shape[2]] = prev_chunk_left_over
+        if prev_chunk_left_over.shape[1] < action_chunk_size:
+            padded = x_t.new_zeros(x_t.shape)
+            padded[:, : prev_chunk_left_over.shape[1]] = prev_chunk_left_over
             prev_chunk_left_over = padded
-
-        assert prev_chunk_left_over.shape == x_t.shape, (
-            "The padded previous chunk must be the same size as the input tensor"
-        )
+        elif prev_chunk_left_over.shape[1] > action_chunk_size:
+            prev_chunk_left_over = prev_chunk_left_over[:, :action_chunk_size]
 
         weights = (
             self.get_prefix_weights(inference_delay, execution_horizon, action_chunk_size)
-            .to(x_t.device)
+            .to(device=x_t.device, dtype=x_t.dtype)
             .unsqueeze(0)
             .unsqueeze(-1)
         )
 
         with torch.enable_grad():
-            v_t = original_denoise_step_partial(x_t)
             x_t.requires_grad_(True)
-
-            x1_t = x_t - time * v_t  # noqa: N806
+            v_t = original_denoise_step_partial(x_t)
+            time_tensor = torch.as_tensor(time, device=x_t.device, dtype=x_t.dtype)
+            x1_t = x_t - time_tensor * v_t  # noqa: N806
             err = (prev_chunk_left_over - x1_t) * weights
             grad_outputs = err.clone().detach()
             correction = torch.autograd.grad(x1_t, x_t, grad_outputs, retain_graph=False)[0]
 
-        max_guidance_weight = torch.as_tensor(self.rtc_config.max_guidance_weight)
-        tau_tensor = torch.as_tensor(tau)
+        tau_tensor = 1 - time_tensor
         squared_one_minus_tau = (1 - tau_tensor) ** 2
         inv_r2 = (squared_one_minus_tau + tau_tensor**2) / (squared_one_minus_tau)
-        c = torch.nan_to_num((1 - tau_tensor) / tau_tensor, posinf=max_guidance_weight)
-        guidance_weight = torch.nan_to_num(c * inv_r2, posinf=max_guidance_weight)
-        guidance_weight = torch.minimum(guidance_weight, max_guidance_weight)
+        c = (1 - tau_tensor) / tau_tensor
+        guidance_weight = torch.nan_to_num(
+            c * inv_r2,
+            nan=0.0,
+            posinf=self.rtc_config.max_guidance_weight,
+            neginf=0.0,
+        ).clamp(max=self.rtc_config.max_guidance_weight)
 
         result = v_t - guidance_weight * correction
 
@@ -248,6 +276,12 @@ class RTCProcessor:
         return result
 
     def get_prefix_weights(self, start, end, total):
+        if start < 0:
+            raise ValueError(f"start must be non-negative, got {start}")
+        if end <= 0:
+            raise ValueError(f"end must be positive, got {end}")
+        if total <= 0:
+            raise ValueError(f"total must be positive, got {total}")
         start = min(start, end)
 
         if self.rtc_config.prefix_attention_schedule == RTCAttentionSchedule.ZEROS:

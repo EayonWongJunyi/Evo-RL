@@ -122,6 +122,7 @@ def test_timed_observation_getters():
     assert math.isclose(to.get_timestamp(), ts, rel_tol=0, abs_tol=1e-6)
     assert to.get_observation() is obs_dict
     assert to.get_timestep() == 0
+    assert to.get_inference_delay() == 0
 
 
 def test_timed_data_deserialization_data_getters():
@@ -153,7 +154,13 @@ def test_timed_data_deserialization_data_getters():
     # TimedObservation
     # ------------------------------------------------------------------
     obs_dict = {OBS_STATE: torch.arange(4).float()}
-    to_in = TimedObservation(timestamp=ts, observation=obs_dict, timestep=7, must_go=True)
+    to_in = TimedObservation(
+        timestamp=ts,
+        observation=obs_dict,
+        timestep=7,
+        must_go=True,
+        inference_delay=4,
+    )
 
     to_bytes = pickle.dumps(to_in)  # nosec
     to_out: TimedObservation = pickle.loads(to_bytes)  # nosec B301
@@ -161,6 +168,7 @@ def test_timed_data_deserialization_data_getters():
     assert math.isclose(to_out.get_timestamp(), ts, rel_tol=0, abs_tol=1e-6)
     assert to_out.get_timestep() == 7
     assert to_out.must_go is True
+    assert to_out.get_inference_delay() == 4
     assert to_out.get_observation().keys() == obs_dict.keys()
     torch.testing.assert_close(to_out.get_observation()[OBS_STATE], obs_dict[OBS_STATE])
 

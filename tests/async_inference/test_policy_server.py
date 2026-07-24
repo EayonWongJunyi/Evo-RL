@@ -43,17 +43,23 @@ class MockPolicy:
             """Empty image features since this test doesn't use images."""
             return {}
 
-    def predict_action_chunk(self, observation: dict[str, torch.Tensor]) -> torch.Tensor:
+    def predict_action_chunk(self, observation: dict[str, torch.Tensor], **kwargs) -> torch.Tensor:
         """Return a chunk of 20 dummy actions."""
+        self.last_predict_kwargs = kwargs
         batch_size = len(observation[OBS_STATE])
         return torch.zeros(batch_size, 20, 6)
 
     def __init__(self):
         self.config = self._Config()
+        self.last_predict_kwargs = {}
+        self.reset_count = 0
 
     def to(self, *args, **kwargs):
         # The server calls `policy.to(device)`. This stub ignores it.
         return self
+
+    def reset(self):
+        self.reset_count += 1
 
     def model(self, batch: dict) -> torch.Tensor:
         # Return a chunk of 20 dummy actions.
@@ -93,7 +99,12 @@ def policy_server():
 # -----------------------------------------------------------------------------
 
 
-def _make_obs(state: torch.Tensor, timestep: int = 0, must_go: bool = False):
+def _make_obs(
+    state: torch.Tensor,
+    timestep: int = 0,
+    must_go: bool = False,
+    inference_delay: int = 0,
+):
     """Create a TimedObservation with a given state vector."""
     # Import only when needed
     from lerobot.async_inference.helpers import TimedObservation
@@ -110,6 +121,7 @@ def _make_obs(state: torch.Tensor, timestep: int = 0, must_go: bool = False):
         timestamp=time.time(),
         timestep=timestep,
         must_go=must_go,
+        inference_delay=inference_delay,
     )
 
 
@@ -214,12 +226,14 @@ def test_predict_action_chunk(monkeypatch, policy_server):
     batch_size = 1
     actions_per_chunk = policy_server.actions_per_chunk
 
-    def _fake_get_action_chunk(_self, _obs, _type="act"):
+    def _fake_get_action_chunk(_self, _obs, *, timestep, inference_delay):
+        assert timestep == 5
+        assert inference_delay == 3
         return torch.zeros(batch_size, actions_per_chunk, action_dim)
 
     monkeypatch.setattr(PolicyServer, "_get_action_chunk", _fake_get_action_chunk, raising=True)
 
-    obs = _make_obs(torch.zeros(6), timestep=5)
+    obs = _make_obs(torch.zeros(6), timestep=5, inference_delay=3)
     timed_actions = policy_server._predict_action_chunk(obs)
 
     assert len(timed_actions) == actions_per_chunk
@@ -228,3 +242,31 @@ def test_predict_action_chunk(monkeypatch, policy_server):
     for i, ta in enumerate(timed_actions):
         expected_ts = obs.get_timestamp() + i * policy_server.config.environment_dt
         assert abs(ta.get_timestamp() - expected_ts) < 1e-6
+
+
+def test_rtc_get_action_chunk_uses_previous_normalized_chunk(policy_server):
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+
+    policy_server.policy_type = "pi05"
+    policy_server.rtc_config = RTCConfig(enabled=True, execution_horizon=4)
+    previous_chunk = torch.arange(120, dtype=torch.float32).reshape(1, 20, 6)
+    policy_server._set_rtc_action_chunk(previous_chunk, timestep=10)
+    observation = {OBS_STATE: torch.zeros(1, 6)}
+
+    policy_server._get_action_chunk(observation, timestep=15, inference_delay=3)
+
+    kwargs = policy_server.policy.last_predict_kwargs
+    assert kwargs["inference_delay"] == 3
+    assert kwargs["execution_horizon"] == 4
+    torch.testing.assert_close(kwargs["prev_chunk_left_over"], previous_chunk[:, 5:])
+
+
+def test_ready_reset_clears_rtc_state_and_policy_cache(policy_server):
+    policy_server._set_rtc_action_chunk(torch.zeros(1, 20, 6), timestep=8)
+
+    policy_server._reset_server()
+
+    assert policy_server._rtc_original_actions is None
+    assert policy_server._rtc_chunk_start_timestep is None
+    assert policy_server.last_processed_obs is None
+    assert policy_server.policy.reset_count == 1
